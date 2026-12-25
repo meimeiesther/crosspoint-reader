@@ -18,6 +18,8 @@
 //   HOME                          back to Home; answered once Home is shown
 //   OPEN [COLD] /path             open a book; COLD (EPUB only) first drops its laid-out chapters
 //   RESTART [HOME|READER]         reboot normally, or silently into Home or the last opened book
+//   BTN <key>[:LONG|:DOUBLE|:<ms>]  a raw press: BACK, CONFIRM, LEFT, RIGHT, UP, DOWN or POWER
+//   IDLE [<ms>]                   answered once the screen has settled, or "timeout <reason>"
 //   KEY CONFIRM|BACK|HOME|NEXT|PREV, TAP <fx> <fy> [ms], LIGHT <percent>, WIFI:<ssid>:<password>
 struct SerialCommand {
   std::string_view name;

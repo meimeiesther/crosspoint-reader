@@ -32,6 +32,9 @@
 #include <memory>
 
 #include "network/CrossPointWebServer.h"
+#include "util/ButtonPressQueue.h"
+#include "util/IdleGate.h"
+#include "util/SerialCommandGrammar.h"
 #include "util/TaskWatchdog.h"
 #endif
 
@@ -218,6 +221,91 @@ void joinWifi(const SerialCommand& cmd, const Context&) {
   debugWifiStartedAt = millis();
 }
 
+// BTN and IDLE from #4458: raw presses through the board-button hook, and a wait
+// answered once the screen has settled.
+ButtonPressQueue presses;
+uint8_t heldButtons = 0;
+IdleGate idleGate;
+constexpr int IDLE_DEFAULT_TIMEOUT_MS = 10000;
+constexpr int IDLE_MAX_TIMEOUT_MS = 600000;
+
+void pressButton(const SerialCommand& cmd, const Context&) {
+  using SerialCommandGrammar::PressKind;
+  static constexpr struct {
+    std::string_view name;
+    uint8_t index;
+  } BUTTONS[] = {{"BACK", HalGPIO::BTN_BACK},   {"CONFIRM", HalGPIO::BTN_CONFIRM}, {"LEFT", HalGPIO::BTN_LEFT},
+                 {"RIGHT", HalGPIO::BTN_RIGHT}, {"UP", HalGPIO::BTN_UP},           {"DOWN", HalGPIO::BTN_DOWN},
+                 {"POWER", HalGPIO::BTN_POWER}};
+  std::string_view name;
+  PressKind kind = PressKind::Short;
+  int holdMs = ButtonPressQueue::SHORT_HOLD_MS;
+  if (!SerialCommandGrammar::parseButtonArg(cmd.arg, name, kind, holdMs, ButtonPressQueue::MAX_HOLD_MS)) {
+    return replyErr(cmd.name, BAD_ARGUMENT);
+  }
+  for (const auto& button : BUTTONS) {
+    if (button.name != name) continue;
+    if (presses.idle() && !gpio.holdSyntheticButtons(0)) return replyErr(cmd.name, "not supported on this board");
+    const size_t count = kind == PressKind::Double ? 2 : 1;
+    if (presses.freeSlots() < count) return replyErr(cmd.name, "busy");
+    if (kind == PressKind::Long) holdMs = ButtonPressQueue::LONG_HOLD_MS;
+    if (kind == PressKind::Short || kind == PressKind::Double) holdMs = ButtonPressQueue::SHORT_HOLD_MS;
+    for (size_t i = 0; i < count; ++i) presses.push(button.index, static_cast<uint16_t>(holdMs));
+    idleGate.noteEffect(presses.takenPresses());
+    return replyOk(cmd.name);
+  }
+  replyErr(cmd.name, BAD_ARGUMENT);
+}
+
+void waitIdle(const SerialCommand& cmd, const Context&) {
+  int timeout = IDLE_DEFAULT_TIMEOUT_MS;
+  if (!cmd.arg.empty() && (!SerialCommandGrammar::parseInt(cmd.arg, timeout) || timeout <= 0)) {
+    return replyErr(cmd.name, BAD_ARGUMENT);
+  }
+  if (timeout > IDLE_MAX_TIMEOUT_MS) timeout = IDLE_MAX_TIMEOUT_MS;
+  if (!idleGate.begin(millis(), static_cast<uint32_t>(timeout))) replyErr(cmd.name, "busy");
+}
+
+void servicePresses(const MappedInputManager& mappedInput) {
+  if (!presses.idle() || heldButtons != 0) {
+    uint8_t committed = 0;
+    for (uint8_t i = 0; i <= HalGPIO::BTN_POWER; ++i) {
+      if (gpio.isPressed(i)) committed |= static_cast<uint8_t>(1u << i);
+    }
+    heldButtons = presses.step(millis(), committed);
+    gpio.holdSyntheticButtons(heldButtons);
+  }
+  if (!idleGate.active()) return;
+  IdleGate::Sample sample;
+  sample.nowMs = millis();
+  sample.busy = activityManager.hasPendingTransition() ? "transition"
+                : activityManager.isRenderBusy()       ? "render"
+                                                       : nullptr;
+  sample.effectHandled = presses.idle() && !mappedInput.hasRemoteClick() && !gpio.injectedTapPending();
+  sample.renderPasses = activityManager.renderPassCount();
+  sample.droppedPresses = presses.droppedPresses();
+  sample.takenPresses = presses.takenPresses();
+  switch (idleGate.step(sample)) {
+    case IdleGate::Verdict::Waiting:
+      break;
+    case IdleGate::Verdict::Idle: {
+      char detail[16];
+      snprintf(detail, sizeof(detail), "%lu", static_cast<unsigned long>(idleGate.elapsedMs(sample.nowMs)));
+      replyOk("IDLE", detail);
+      break;
+    }
+    case IdleGate::Verdict::TimedOut: {
+      char detail[48];
+      snprintf(detail, sizeof(detail), "timeout %s", idleGate.reason());
+      replyErr("IDLE", detail);
+      break;
+    }
+    case IdleGate::Verdict::PressDropped:
+      replyErr("IDLE", "press dropped");
+      break;
+  }
+}
+
 bool homePending = false;
 unsigned long homeRequestedAt = 0;
 constexpr unsigned long HOME_REPLY_TIMEOUT_MS = 10000;
@@ -339,6 +427,8 @@ constexpr Command COMMANDS[] = {
     {"TAP", true, tapScreen},
     {"LIGHT", true, setLight},
     {"WIFI", true, joinWifi},
+    {"BTN", true, pressButton},
+    {"IDLE", true, waitIdle},
 };
 
 void runCommand(const SerialCommand& cmd, const Context& context) {
@@ -400,6 +490,16 @@ bool pollSerialConsole(GfxRenderer& renderer, MappedInputManager& mappedInput) {
 bool serialConsoleKeepsAwake() {
 #ifdef CROSSPOINT_SERIAL_TEST_HOOKS
   return debugWifiConnecting || (debugWebServer && debugWebServer->isRunning());
+#else
+  return false;
+#endif
+}
+
+bool serviceSerialConsole([[maybe_unused]] const MappedInputManager& mappedInput) {
+#ifdef CROSSPOINT_SERIAL_TEST_HOOKS
+  const bool working = !presses.idle() || heldButtons != 0 || idleGate.isWaiting();
+  servicePresses(mappedInput);
+  return working;
 #else
   return false;
 #endif

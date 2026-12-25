@@ -22,3 +22,7 @@ bool pollSerialConsole(GfxRenderer& renderer, MappedInputManager& mappedInput);
 // True while the WIFI hook is joining a network or serving the web server, so
 // the main loop keeps the reader awake.
 bool serialConsoleKeepsAwake();
+
+// Once per main-loop pass, after activityManager.loop(): plays out queued
+// presses and answers a pending IDLE. True while it had such work.
+bool serviceSerialConsole(const MappedInputManager& mappedInput);
